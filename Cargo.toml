@@ -1,0 +1,63 @@
+[package]
+edition      = "2024"
+name         = "esp32-elf-pager"
+rust-version = "1.88"
+version      = "0.1.0"
+
+[[bin]]
+name = "esp32-elf-pager"
+path = "./src/main.rs"
+
+# Pick exactly one board. The cargo aliases in .cargo/config.toml set the matching target.
+[features]
+default = ["devkit"]
+# Classic ESP32 DevKit: two LEDs, no screen.
+devkit = [
+    "esp-hal/esp32",
+    "esp-bootloader-esp-idf/esp32",
+    "esp-println/esp32",
+    "esp-println/uart",
+    "esp-backtrace/esp32",
+    "esp-rtos/esp32",
+    "esp-radio/esp32",
+]
+# Heltec WiFi LoRa 32 V3 (ESP32-S3, CP2102 USB-serial): 128x64 SSD1306 OLED, one LED.
+heltec-v3 = ["heltec"]
+# Heltec WiFi LoRa 32 V4, ESP32-S3R2 version (native USB): same pins as the V3.
+# The S3R8 version moves Vext and other pins, and isn't supported yet.
+heltec-v4 = ["heltec"]
+# Internal: pins and chip shared by the Heltec boards. Logs go to native USB when a host
+# is attached there (V4), otherwise to UART0 (V3's CP2102).
+heltec = [
+    "esp-hal/esp32s3",
+    "esp-bootloader-esp-idf/esp32s3",
+    "esp-println/esp32s3",
+    "esp-println/auto",
+    "esp-backtrace/esp32s3",
+    "esp-rtos/esp32s3",
+    "esp-radio/esp32s3",
+    "screen",
+]
+# Internal: the board has an SSD1306 OLED.
+screen = ["dep:ssd1306", "dep:embedded-graphics"]
+
+[dependencies]
+esp-hal                = { version = "~1.1.0", features = ["unstable"] }
+esp-bootloader-esp-idf = "0.5.0"
+esp-println            = { version = "0.17.0", default-features = false, features = ["critical-section"] }
+esp-backtrace          = { version = "0.19.0", features = ["panic-handler", "println"] }
+critical-section       = "1.2.0"
+esp-alloc              = "0.10.0"
+esp-rtos               = { version = "0.3.0", features = ["esp-radio", "esp-alloc"] }
+esp-radio              = { version = "0.18.0", features = ["wifi", "esp-now", "esp-alloc", "unstable"] }
+ssd1306                = { version = "0.10.0", optional = true }
+embedded-graphics      = { version = "0.8.2", optional = true }
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1
+debug         = 2
+lto           = 'fat'
+opt-level     = 's'

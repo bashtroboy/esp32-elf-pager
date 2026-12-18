@@ -1,0 +1,25 @@
+# Build and flash one board:
+#   cargo devkit    classic ESP32 DevKit
+#   cargo heltec    Heltec WiFi LoRa 32 V3
+#   cargo heltec4   Heltec WiFi LoRa 32 V4 (ESP32-S3R2 version)
+# With more than one board plugged in, choose the port with ESPFLASH_PORT=/dev/cu.usbserial-XXXX.
+[alias]
+devkit       = "run --release --target xtensa-esp32-none-elf"
+heltec       = "run --release --target xtensa-esp32s3-none-elf --no-default-features --features heltec-v3"
+heltec4      = "run --release --target xtensa-esp32s3-none-elf --no-default-features --features heltec-v4"
+build-devkit = "build --release --target xtensa-esp32-none-elf"
+build-heltec = "build --release --target xtensa-esp32s3-none-elf --no-default-features --features heltec-v3"
+build-heltec4 = "build --release --target xtensa-esp32s3-none-elf --no-default-features --features heltec-v4"
+
+[target.xtensa-esp32-none-elf]
+runner = "espflash flash --monitor --chip esp32"
+
+[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --monitor --chip esp32s3"
+
+[build]
+rustflags = ["-C", "link-arg=-nostartfiles"]
+target = "xtensa-esp32-none-elf"
+
+[unstable]
+build-std = ["alloc", "core"]
