@@ -2,11 +2,12 @@
 //!
 //! Layout: the 64x64 emoji fills the left half; text goes on the right.
 //!
-//! The drone hovers: it drifts gently up and down whenever it's on screen.
+//! Emoji are animated: each steps through its frames (see `tools/gen_emoji.py`) once per
+//! `FRAME_MS`. The QR code has a single frame, so it stays still and scans.
 //!
-//! The screen starts on the "Elf Pager" splash, and returns to it after `IDLE_MS` with
-//! nothing happening.
-//! The splash shifts a few pixels every minute so a static image doesn't burn into the OLED.
+//! The screen starts on the "Elf Pager" splash. After `IDLE_MS` with nothing happening it
+//! goes back to the splash, and after `SPLASH_MS` on the splash it switches off to save
+//! battery (and the OLED). A button press or a received message switches it back on.
 
 use embedded_graphics::image::{Image, ImageRaw};
 use embedded_graphics::mono_font::ascii::{FONT_5X8, FONT_6X10, FONT_6X13_BOLD, FONT_10X20};
@@ -29,18 +30,13 @@ use crate::message::Message;
 const RECEIVED_MS: u64 = 5_000;
 /// How long the "sent" confirmation stays on screen.
 const SENT_MS: u64 = 1_500;
-/// The received emoji bobs up and down this often.
-const BOUNCE_MS: u64 = 150;
-/// The drone moves to its next hover height this often.
-const HOVER_MS: u64 = 200;
-/// Vertical offsets the drone cycles through while hovering.
-const HOVER_OFFSETS: [i32; 4] = [0, -1, -2, -1];
+/// Emoji animations step this often. Each step redraws the screen, which takes about 25 ms
+/// over I2C.
+const FRAME_MS: u64 = 150;
 /// The selection screen gives way to the splash after this long without activity.
-const IDLE_MS: u64 = 30_000;
-/// The splash moves to its next position this often.
-const SPLASH_SHIFT_MS: u64 = 60_000;
-/// Small offsets the splash cycles through, to spread OLED wear.
-const SPLASH_OFFSETS: [(i32, i32); 5] = [(0, 0), (2, 1), (-2, 2), (1, -2), (-1, -1)];
+const IDLE_MS: u64 = 10_000;
+/// The splash stays up this long before the screen switches off.
+const SPLASH_MS: u64 = 30_000;
 
 const TEXT_X: i32 = 68;
 
@@ -54,8 +50,10 @@ enum View {
     Selected,
     /// `ok` is false if none of the broadcasts went out.
     Sent { until: Instant, ok: bool },
-    Received { from: [u8; 6], until: Instant, next_bounce: Instant, up: bool },
-    Splash { next_shift: Instant, position: usize },
+    Received { from: [u8; 6], until: Instant },
+    Splash,
+    /// The panel is switched off.
+    Off,
 }
 
 pub struct Display {
@@ -63,11 +61,13 @@ pub struct Display {
     selected: Message,
     shown: Message,
     view: View,
-    /// When the selection screen was last shown, for the idle timeout.
+    /// When the selection screen or the splash was last shown, for the timeouts.
     idle_since: Instant,
-    /// Index into `HOVER_OFFSETS`, and when to move to the next one.
-    hover: usize,
-    next_hover: Instant,
+    /// Whether the panel is switched on.
+    lit: bool,
+    /// Position in the shown emoji's animation sequence, and when to take the next step.
+    step: usize,
+    next_step: Instant,
 }
 
 impl Display {
@@ -82,9 +82,16 @@ impl Display {
         oled.init().ok()?;
 
         let now = Instant::now();
-        let view = View::Splash { next_shift: now + Duration::from_millis(SPLASH_SHIFT_MS), position: 0 };
-        let mut display =
-            Self { oled, selected, shown: selected, view, idle_since: now, hover: 0, next_hover: now };
+        let mut display = Self {
+            oled,
+            selected,
+            shown: selected,
+            view: View::Splash,
+            idle_since: now,
+            lit: true, // init() switches the panel on
+            step: 0,
+            next_step: now,
+        };
         display.draw();
         Some(display)
     }
@@ -95,15 +102,16 @@ impl Display {
         self.shown = message;
         self.view = View::Selected;
         self.idle_since = Instant::now();
+        self.restart_animation();
         self.draw();
     }
 
-    /// True while the splash is showing.
+    /// True while the screen is off or showing the splash.
     pub fn is_asleep(&self) -> bool {
-        matches!(self.view, View::Splash { .. })
+        matches!(self.view, View::Splash | View::Off)
     }
 
-    /// Leave the splash and show the selected message again.
+    /// Switch on if needed, and show the selected message.
     pub fn wake(&mut self) {
         self.show_selected(self.selected);
     }
@@ -112,6 +120,7 @@ impl Display {
     pub fn show_sent(&mut self, ok: bool) {
         self.shown = self.selected;
         self.view = View::Sent { until: Instant::now() + Duration::from_millis(SENT_MS), ok };
+        self.restart_animation();
         self.draw();
     }
 
@@ -119,66 +128,82 @@ impl Display {
     pub fn show_received(&mut self, message: Message, from: [u8; 6]) {
         let now = Instant::now();
         self.shown = message;
-        self.view = View::Received {
-            from,
-            until: now + Duration::from_millis(RECEIVED_MS),
-            next_bounce: now + Duration::from_millis(BOUNCE_MS),
-            up: false,
-        };
+        self.view = View::Received { from, until: now + Duration::from_millis(RECEIVED_MS) };
+        self.restart_animation();
         self.draw();
+    }
+
+    fn restart_animation(&mut self) {
+        self.step = 0;
+        self.next_step = Instant::now() + Duration::from_millis(FRAME_MS);
     }
 
     /// Animate, and return to the selection screen when a view times out. Call often.
     pub fn tick(&mut self) {
         let now = Instant::now();
-        // The drone hovers on the selection and sent screens. The received screen has its own
-        // bounce, and the splash doesn't show it.
-        if self.shown == Message::Drone
-            && matches!(self.view, View::Selected | View::Sent { .. })
-            && now >= self.next_hover
-        {
-            self.hover = (self.hover + 1) % HOVER_OFFSETS.len();
-            self.next_hover = now + Duration::from_millis(HOVER_MS);
-            self.draw();
+        // Step the emoji's animation. Only redraw if something on screen changes.
+        if !self.is_asleep() && now >= self.next_step {
+            self.step += 1;
+            self.next_step = now + Duration::from_millis(FRAME_MS);
+            if self.shown.art().sequence.len() > 1 {
+                self.draw();
+            }
         }
         match &mut self.view {
             View::Selected => {
                 if now - self.idle_since >= Duration::from_millis(IDLE_MS) {
-                    self.view = View::Splash {
-                        next_shift: now + Duration::from_millis(SPLASH_SHIFT_MS),
-                        position: 0,
-                    };
+                    self.view = View::Splash;
+                    self.idle_since = now;
                     self.draw();
                 }
             }
-            View::Splash { next_shift, position } => {
-                if now >= *next_shift {
-                    *position = (*position + 1) % SPLASH_OFFSETS.len();
-                    *next_shift += Duration::from_millis(SPLASH_SHIFT_MS);
-                    self.draw();
+            View::Splash => {
+                if now - self.idle_since >= Duration::from_millis(SPLASH_MS) {
+                    self.switch_off();
                 }
             }
+            View::Off => {}
             View::Sent { until, .. } => {
                 if now >= *until {
                     self.show_selected(self.selected);
                 }
             }
-            View::Received { until, next_bounce, up, .. } => {
+            View::Received { until, .. } => {
                 if now >= *until {
                     self.show_selected(self.selected);
-                } else if now >= *next_bounce {
-                    *up = !*up;
-                    *next_bounce += Duration::from_millis(BOUNCE_MS);
-                    self.draw();
                 }
             }
         }
     }
 
-    fn draw(&mut self) {
-        if let View::Splash { position, .. } = self.view {
-            return self.draw_splash(SPLASH_OFFSETS[position]);
+    fn switch_off(&mut self) {
+        self.view = View::Off;
+        if self.oled.set_display_on(false).is_err() {
+            esp_println::println!("display: switching off failed");
         }
+        self.lit = false;
+    }
+
+    /// Draw the current view, and switch the panel on if it's off.
+    fn draw(&mut self) {
+        match self.view {
+            View::Off => return,
+            View::Splash => self.draw_splash(),
+            _ => self.draw_message(),
+        }
+        if self.oled.flush().is_err() {
+            esp_println::println!("display: flush failed");
+        }
+        // Switch on only after the new frame is in, so the old one never flashes up.
+        if !self.lit {
+            if self.oled.set_display_on(true).is_err() {
+                esp_println::println!("display: switching on failed");
+            }
+            self.lit = true;
+        }
+    }
+
+    fn draw_message(&mut self) {
         let small = MonoTextStyle::new(&FONT_5X8, BinaryColor::On);
         let normal = MonoTextStyle::new(&FONT_6X10, BinaryColor::On);
         let bold = MonoTextStyle::new(&FONT_6X13_BOLD, BinaryColor::On);
@@ -186,14 +211,10 @@ impl Display {
 
         self.oled.clear_buffer();
 
-        let emoji_y = match self.view {
-            View::Received { up: true, .. } => -3,
-            View::Received { .. } => 0,
-            _ if message == Message::Drone => HOVER_OFFSETS[self.hover],
-            _ => 0,
-        };
-        let raw = ImageRaw::<BinaryColor>::new(message.art(), emoji_art::SIZE);
-        Image::new(&raw, Point::new(0, emoji_y)).draw(&mut self.oled).ok();
+        let anim = message.art();
+        let frame = anim.sequence[self.step % anim.sequence.len()] as usize;
+        let raw = ImageRaw::<BinaryColor>::new(&anim.frames[frame], emoji_art::SIZE);
+        Image::new(&raw, Point::new(0, 0)).draw(&mut self.oled).ok();
 
         // Label, near the top of the right half.
         let mut y = 12;
@@ -226,7 +247,7 @@ impl Display {
                     .draw(&mut self.oled)
                     .ok();
             }
-            View::Splash { .. } => unreachable!("drawn by draw_splash"),
+            View::Splash | View::Off => unreachable!("not drawn here"),
             View::Received { from, .. } => {
                 // Last two bytes of the sender's MAC, enough to tell boards apart.
                 let mut mac = [0u8; 5];
@@ -242,21 +263,17 @@ impl Display {
                     .ok();
             }
         }
-
-        if self.oled.flush().is_err() {
-            esp_println::println!("display: flush failed");
-        }
     }
 }
 
 impl Display {
     /// "Elf Pager" over the Robotics Centre logo, both centred.
-    fn draw_splash(&mut self, (dx, dy): (i32, i32)) {
+    fn draw_splash(&mut self) {
         let title = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
         self.oled.clear_buffer();
 
         // "Elf Pager" is 9 characters of 10 px.
-        Text::with_baseline("Elf Pager", Point::new((128 - 90) / 2 + dx, 6 + dy), title, Baseline::Top)
+        Text::with_baseline("Elf Pager", Point::new((128 - 90) / 2, 6), title, Baseline::Top)
             .draw(&mut self.oled)
             .ok();
 
@@ -264,11 +281,7 @@ impl Display {
         // Centred in the space below the 26 px title.
         let x = (128 - splash_art::LOGO_WIDTH as i32) / 2;
         let y = 26 + (64 - 26 - splash_art::LOGO_HEIGHT as i32) / 2;
-        Image::new(&raw, Point::new(x + dx, y + dy)).draw(&mut self.oled).ok();
-
-        if self.oled.flush().is_err() {
-            esp_println::println!("display: flush failed");
-        }
+        Image::new(&raw, Point::new(x, y)).draw(&mut self.oled).ok();
     }
 }
 

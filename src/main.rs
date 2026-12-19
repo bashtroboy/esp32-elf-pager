@@ -11,6 +11,10 @@
 //! Radio: ESP-NOW broadcast on Wi-Fi channel 1, no router or pairing. Each send goes out a
 //! few times because broadcasts aren't acknowledged; receivers drop the repeats. Receivers
 //! never forward, so messages only reach boards in direct range.
+//!
+//! The Heltecs also send and listen on LoRa (see `lora.rs`), which reaches much further.
+//! A send that arrives over both radios carries the same sender MAC and nonce, so it's
+//! shown once.
 
 #![no_std]
 #![no_main]
@@ -24,6 +28,8 @@ mod display;
 #[cfg_attr(not(feature = "screen"), allow(dead_code))]
 mod emoji_art;
 mod leds;
+#[cfg(feature = "lora")]
+mod lora;
 mod message;
 #[cfg(feature = "screen")]
 mod splash_art;
@@ -130,8 +136,65 @@ fn main() -> ! {
     // The controller must stay alive: dropping it shuts Wi-Fi down.
     let (_controller, interfaces) =
         esp_radio::wifi::new(p.WIFI, Default::default()).expect("Wi-Fi init failed");
+    // The MAC that ESP-NOW frames carry as their source address.
+    #[cfg_attr(not(feature = "lora"), allow(unused_variables))]
+    let my_mac = interfaces.station.mac_address();
     let mut esp_now = interfaces.esp_now;
     let rng = Rng::new();
+
+    // Heltec V3 and V4: SX1262 on SPI (SCK 9, MOSI 10, MISO 11, CS 8), reset on GPIO12,
+    // BUSY on GPIO13, interrupts on DIO1 = GPIO14.
+    #[cfg(feature = "lora")]
+    let mut lora = {
+        use esp_hal::spi::Mode;
+        use esp_hal::spi::master::{Config as SpiConfig, Spi};
+        use esp_hal::time::Rate;
+
+        // V4: the front-end module is powered by GPIO7 and enabled by GPIO2. GPIO2 is
+        // strapped by the board at power-up to say which FEM is fitted: high for the V4.3's
+        // KCT8103L (TX/RX select on GPIO5), low for the V4.2's GC1109 (on GPIO46).
+        #[cfg(feature = "heltec-v4")]
+        let fem = {
+            let mut gpio2 = p.GPIO2;
+            let kct8103l = Input::new(gpio2.reborrow(), InputConfig::default()).is_high();
+            let power = Output::new(p.GPIO7, Level::High, OutputConfig::default());
+            let enable = Output::new(gpio2, Level::High, OutputConfig::default());
+            let tx = if kct8103l {
+                println!("esp32-elf-pager: LoRa front end is a KCT8103L (V4.3)");
+                Output::new(p.GPIO5, Level::Low, OutputConfig::default())
+            } else {
+                println!("esp32-elf-pager: LoRa front end is a GC1109 (V4.2)");
+                Output::new(p.GPIO46, Level::Low, OutputConfig::default())
+            };
+            wait_ms(1);
+            Some(lora::Fem { power, enable, tx })
+        };
+        #[cfg(not(feature = "heltec-v4"))]
+        let fem = None;
+
+        let spi = Spi::new(p.SPI2, SpiConfig::default().with_frequency(Rate::from_mhz(8)).with_mode(Mode::_0))
+            .expect("SPI config")
+            .with_sck(p.GPIO9)
+            .with_mosi(p.GPIO10)
+            .with_miso(p.GPIO11);
+        match lora::Lora::new(
+            spi,
+            Output::new(p.GPIO8, Level::High, OutputConfig::default()),
+            Output::new(p.GPIO12, Level::High, OutputConfig::default()),
+            Input::new(p.GPIO13, InputConfig::default()),
+            Input::new(p.GPIO14, InputConfig::default()),
+            fem,
+        ) {
+            Ok(lora) => {
+                println!("esp32-elf-pager: LoRa ready");
+                Some(lora)
+            }
+            Err(e) => {
+                println!("esp32-elf-pager: LoRa radio not working ({:?}), using ESP-NOW only", e);
+                None
+            }
+        }
+    };
 
     out.ready(selected);
     println!("esp32-elf-pager: ready. Tap BOOT to pick a message, hold to send. Selected: {}", selected.name());
@@ -148,8 +211,20 @@ fn main() -> ! {
                 out.selected(selected);
             }
             Some(Press::Long) => {
-                let ok = send(&mut esp_now, selected, rng.random(), &mut out);
-                out.sent(ok > 0);
+                let nonce = rng.random();
+                // LoRa first: it transmits in the background while ESP-NOW sends.
+                #[cfg(feature = "lora")]
+                let lora_ok = match &mut lora {
+                    Some(l) => {
+                        l.send(&message::encode_lora(selected, nonce, my_mac), rng.random());
+                        true
+                    }
+                    None => false,
+                };
+                #[cfg(not(feature = "lora"))]
+                let lora_ok = false;
+                let ok = send(&mut esp_now, selected, nonce, &mut out);
+                out.sent(ok > 0 || lora_ok);
             }
             None => {}
         }
@@ -160,11 +235,23 @@ fn main() -> ! {
             if !recent.insert(from, nonce) {
                 continue;
             }
-
             println!(
-                "esp32-elf-pager: {} from {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} (rssi {})",
-                message.name(), from[0], from[1], from[2], from[3], from[4], from[5],
-                rx.info.rx_control.rssi
+                "esp32-elf-pager: {} from {} via ESP-NOW (rssi {})",
+                message.name(), Mac(from), rx.info.rx_control.rssi
+            );
+            out.received(message, from);
+            buzzer.play(message);
+        }
+
+        #[cfg(feature = "lora")]
+        if let Some(l) = &mut lora
+            && let Some(rx) = l.poll()
+            && let Some((message, nonce, from)) = message::decode_lora(rx.data())
+            && recent.insert(from, nonce)
+        {
+            println!(
+                "esp32-elf-pager: {} from {} via LoRa (rssi {}, snr {})",
+                message.name(), Mac(from), rx.rssi, rx.snr
             );
             out.received(message, from);
             buzzer.play(message);
@@ -191,6 +278,16 @@ fn send(esp_now: &mut EspNow<'_>, message: Message, nonce: u32, out: &mut Feedba
     }
     println!("esp32-elf-pager: sent {} ({}/{} broadcasts went out)", message.name(), ok, SEND_REPEATS);
     ok
+}
+
+/// Prints a MAC address as aa:bb:cc:dd:ee:ff.
+struct Mac([u8; 6]);
+
+impl core::fmt::Display for Mac {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let m = self.0;
+        write!(f, "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
+    }
 }
 
 /// The last few (sender MAC, nonce) pairs seen, oldest overwritten first.
@@ -265,8 +362,8 @@ impl Feedback<'_> {
         let _ = (message, from);
     }
 
-    /// If the screen is showing the splash, wake it and return true. The button press that
-    /// woke it then does nothing else, so a sleeping board never sends blind.
+    /// If the screen is off or showing the splash, wake it and return true. The button
+    /// press that woke it then does nothing else, so a sleeping board never sends blind.
     fn wake(&mut self) -> bool {
         #[cfg(feature = "screen")]
         if let Some(d) = &mut self.display

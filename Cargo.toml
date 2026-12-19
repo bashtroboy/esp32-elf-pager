@@ -37,9 +37,12 @@ heltec = [
     "esp-rtos/esp32s3",
     "esp-radio/esp32s3",
     "screen",
+    "lora",
 ]
 # Internal: the board has an SSD1306 OLED.
 screen = ["dep:ssd1306", "dep:embedded-graphics"]
+# Internal: the board has an SX1262 LoRa radio, used alongside ESP-NOW.
+lora = []
 
 [dependencies]
 esp-hal                = { version = "~1.1.0", features = ["unstable"] }

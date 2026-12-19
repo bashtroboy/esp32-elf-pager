@@ -43,6 +43,7 @@ const PARTY_PARROT: &[Note] = &[n(F5, 120), n(A5, 120), n(F5, 120), n(A5, 120), 
 const CELEBRATE: &[Note] =
     &[n(C5, 100), n(D5, 100), n(E5, 100), n(G5, 100), n(REST, 60), n(E5, 100), n(G5, 400)];
 const DRONE: &[Note] = &[n(G5, 100), n(REST, 40), n(G5, 100), n(C6, 350)];
+const QR_CODE: &[Note] = &[n(C6, 80), n(REST, 40), n(C6, 80)];
 
 pub fn tune(message: Message) -> &'static [Note] {
     match message {
@@ -52,6 +53,7 @@ pub fn tune(message: Message) -> &'static [Note] {
         Message::PartyParrot => PARTY_PARROT,
         Message::Celebrate => CELEBRATE,
         Message::Drone => DRONE,
+        Message::QrCode => QR_CODE,
     }
 }
 

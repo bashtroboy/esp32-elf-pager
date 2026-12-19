@@ -18,26 +18,35 @@ while it's pressed and the firmware can't time the press. It just restarts the b
 
 ### Messages
 
-![The six emoji](docs/emoji.png)
+![The seven emoji](docs/emoji.png)
 
-Thumbs up, smiley, rocket, party parrot, celebrate, and a drone labelled "Let's go!".
-They cycle in that order. On a screen, the drone hovers gently up and down.
+Thumbs up, smiley, rocket, party parrot, celebrate, a drone labelled "Let's go!", and a
+QR code for [darrenhodder.ca](https://www.darrenhodder.ca/) labelled "Scan me!". They
+cycle in that order.
+
+On a screen the emoji are animated: the thumb pumps, the smiley winks, the rocket flies
+through passing stars, the parrot bobs to the music, the popper bursts, and the drone
+hovers. The QR code stays still so a phone can scan it; hold the phone close, as it's
+only about 9 mm across on the 0.96" screen.
 
 ### What each board shows
 
 | | With a screen (Heltecs) | Without a screen (DevKit) |
 |---|---|---|
-| Message selected | Emoji, name and `n/6` | LEDs pulse *n* times (1 = thumbs up … 6 = drone) |
+| Message selected | Emoji, name and `n/7` | LEDs pulse *n* times (1 = thumbs up … 7 = QR code) |
 | Message sent | Emoji and `SENT!` for 1.5 s (`FAILED` if no broadcast went out) | One solid flash (none if the send failed) |
-| Message received | Emoji, bouncing, with the sender's MAC ending, for 5 s, **and** the LED flashes very fast | LEDs flash very fast for 5 s |
-| At startup, and after 30 s with nothing happening | "Elf Pager" splash with the Robotics Centre logo | — |
+| Message received | Emoji, animated, with the sender's MAC ending, for 5 s, **and** the LED flashes very fast | LEDs flash very fast for 5 s |
+| At startup, and after 10 s with nothing happening | "Elf Pager" splash with the Robotics Centre logo | — |
+| 30 s on the splash | Screen switches off, to save battery | — |
 
 The LEDs flash on every received message, screen or not, to catch the eye.
 
-The splash shifts a couple of pixels every minute so a static image doesn't burn into
-the OLED. A received message wakes the screen and shows itself. A button press wakes
-the screen to the selected message, and that press does nothing else, so a sleeping
-board never sends a message you can't see.
+A received message switches the screen back on and shows itself. A button press wakes
+the screen (from off or from the splash) to the selected message, and that press does
+nothing else, so a sleeping board never sends a message you can't see.
+
+The radio keeps listening while the screen is off, and that's most of the power draw:
+an ESP32-S3 receiving on Wi-Fi takes roughly 100 mA, the OLED tens of mA at most.
 
 If a Heltec's screen doesn't respond at startup, it falls back to the LED.
 
@@ -52,7 +61,8 @@ Every received message also goes to the buzzer, which is a stub for now (see bel
 | Heltec WiFi LoRa 32 V4 (HTIT-WB32LAF, ESP32-S3R2) | ESP32-S3 | `heltec-v4` | Same as the V3 | GPIO35 (white) |
 
 ESP-NOW works the same on both chips, so the DevKit and the Heltecs all talk to
-each other. The Heltecs' LoRa radios aren't used.
+each other. The Heltecs also send and listen on LoRa, which only they have (see
+[LoRa](#lora) below).
 
 The V4 also comes in an ESP32-S3R8 version, whose 8 MB PSRAM takes GPIO33–37 and
 moves Vext. That version isn't supported yet: its screen would stay blank.
@@ -97,8 +107,35 @@ or setup: flash the firmware onto each board and they find each other.
 - **Channel:** everything runs on Wi-Fi channel 1, the default. All boards
   must be on the same channel.
 
-The serial monitor logs each send and receive, including the sender's MAC address
-and signal strength (RSSI).
+The serial monitor logs each send and receive, including the sender's MAC address,
+which radio it came over, and signal strength (RSSI).
+
+### LoRa
+
+The Heltecs send every message over LoRa as well as ESP-NOW, and listen on both. LoRa
+reaches much further, hundreds of metres indoors and kilometres in the open, but only
+between Heltecs: the DevKit has no LoRa radio, and messages aren't relayed to it.
+
+- **Settings:** 915 MHz (the 902–928 MHz band used in Canada and the US), spreading
+  factor 9, 125 kHz, coding rate 4/5, and the "private" sync word (0x12), so LoRaWAN and
+  Meshtastic traffic is filtered out. One packet takes about 185 ms on air. Boards sold
+  for 868 MHz need `FREQUENCY_HZ` and the image calibration changed in `src/lora.rs`.
+- **Send:** each message goes out twice, 60–260 ms apart, in the background.
+- **Packet:** `ELFLORA1`, the nonce and the message number as above, then the
+  sender's MAC (6 bytes). LoRa frames carry no sender address, and the MAC lets a board
+  recognise a send that also arrived over ESP-NOW and show it once.
+- **Power:** the SX1262 transmits at 14 dBm on the V3. On the V4 it's set to 5 dBm and the
+  front-end module amplifies that; check the output if you need a specific level.
+- **V4 front end:** GPIO7 powers it and GPIO2 enables it. At power-up GPIO2 says which
+  chip is fitted, and the firmware switches it between transmit and receive with GPIO5
+  (V4.3, KCT8103L) or GPIO46 (V4.2, GC1109). The boot log says which it found.
+
+Keep the LoRa antenna attached: transmitting without one can damage the radio. If the
+LoRa radio doesn't answer at startup, the board carries on with ESP-NOW only, and says so
+in the log.
+
+Like ESP-NOW, LoRa packets aren't encrypted or signed: anyone with a LoRa receiver on
+the same settings can read them, and send their own.
 
 ## Buzzer (stub)
 
@@ -116,7 +153,13 @@ The bitmaps in `src/emoji_art.rs` are generated from simple shapes by
 python3 tools/gen_emoji.py --preview docs/emoji.png
 ```
 
-`--preview` also writes the preview image and prints each emoji as ASCII.
+`--preview` also writes the preview image (first frames) and prints each emoji as ASCII.
+`--frames sheet.png` writes every animation frame, one emoji per row. Each emoji
+function returns its frames and the order to play them in, one step per 150 ms.
+
+The QR code is encoded by the script itself (version 2, error correction L, no
+packages needed). To point it somewhere else, change `QR_URL`; it must be 32 bytes or
+fewer.
 
 The splash logo in `src/splash_art.rs` is converted from `docs/robotics-centre-logo.png`
 by `tools/gen_logo.py`. It keeps the orange pixels and scales them to fit under the

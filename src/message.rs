@@ -11,16 +11,19 @@ pub enum Message {
     Celebrate,
     /// Shown with the label "Let's go!".
     Drone,
+    /// A QR code for https://www.darrenhodder.ca/
+    QrCode,
 }
 
 impl Message {
-    pub const ALL: [Message; 6] = [
+    pub const ALL: [Message; 7] = [
         Message::ThumbsUp,
         Message::Smiley,
         Message::Rocket,
         Message::PartyParrot,
         Message::Celebrate,
         Message::Drone,
+        Message::QrCode,
     ];
 
     /// Position in the cycle, counting from 0.
@@ -44,6 +47,7 @@ impl Message {
             Message::PartyParrot => "party parrot",
             Message::Celebrate => "celebrate",
             Message::Drone => "drone (let's go!)",
+            Message::QrCode => "qr code (darrenhodder.ca)",
         }
     }
 
@@ -57,12 +61,13 @@ impl Message {
             Message::PartyParrot => &["PARTY", "PARROT"],
             Message::Celebrate => &["CELEBRATE"],
             Message::Drone => &["LET'S", "GO!"],
+            Message::QrCode => &["SCAN", "ME!"],
         }
     }
 
-    /// 64x64 one-bit bitmap, row-major, MSB first.
+    /// The emoji's 64x64 animation frames.
     #[allow(dead_code)] // only used on boards with a screen
-    pub fn art(self) -> &'static [u8] {
+    pub fn art(self) -> &'static emoji_art::Animation {
         match self {
             Message::ThumbsUp => &emoji_art::THUMBS_UP,
             Message::Smiley => &emoji_art::SMILEY,
@@ -70,6 +75,7 @@ impl Message {
             Message::PartyParrot => &emoji_art::PARTY_PARROT,
             Message::Celebrate => &emoji_art::CELEBRATE,
             Message::Drone => &emoji_art::DRONE,
+            Message::QrCode => &emoji_art::QR_CODE,
         }
     }
 }
@@ -99,4 +105,36 @@ pub fn decode(data: &[u8]) -> Option<(Message, u32)> {
     }
     let nonce = u32::from_le_bytes(data[8..12].try_into().ok()?);
     Some((Message::from_index(data[12])?, nonce))
+}
+
+/// Identifies our LoRa packets. Versioned the same way as `MAGIC`.
+#[allow(dead_code)] // only used on boards with LoRa
+const LORA_MAGIC: &[u8; 8] = b"ELFLORA1";
+
+/// LoRa packet: the ESP-NOW packet's fields, with LORA_MAGIC, plus the sender's MAC
+/// (6 bytes). LoRa frames have no sender address of their own, and the MAC lets receivers
+/// recognise a send that also arrived over ESP-NOW (same MAC and nonce) and show it once.
+#[allow(dead_code)]
+pub const LORA_PACKET_LEN: usize = PACKET_LEN + 6;
+
+#[allow(dead_code)]
+pub fn encode_lora(message: Message, nonce: u32, mac: [u8; 6]) -> [u8; LORA_PACKET_LEN] {
+    let mut packet = [0u8; LORA_PACKET_LEN];
+    packet[..PACKET_LEN].copy_from_slice(&encode(message, nonce));
+    packet[..8].copy_from_slice(LORA_MAGIC);
+    packet[PACKET_LEN..].copy_from_slice(&mac);
+    packet
+}
+
+/// Returns (message, nonce, sender MAC), or None if the packet isn't one of ours.
+#[allow(dead_code)]
+pub fn decode_lora(data: &[u8]) -> Option<(Message, u32, [u8; 6])> {
+    if data.len() != LORA_PACKET_LEN || &data[..8] != LORA_MAGIC {
+        return None;
+    }
+    let mut espnow = [0u8; PACKET_LEN];
+    espnow.copy_from_slice(&data[..PACKET_LEN]);
+    espnow[..8].copy_from_slice(MAGIC);
+    let (message, nonce) = decode(&espnow)?;
+    Some((message, nonce, data[PACKET_LEN..].try_into().ok()?))
 }
