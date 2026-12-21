@@ -138,7 +138,7 @@ impl Display {
         self.next_step = Instant::now() + Duration::from_millis(FRAME_MS);
     }
 
-    /// Animate, and return to the selection screen when a view times out. Call often.
+    /// Animate, and move on when a view times out. Call often.
     pub fn tick(&mut self) {
         let now = Instant::now();
         // Step the emoji's animation. Only redraw if something on screen changes.
@@ -152,9 +152,7 @@ impl Display {
         match &mut self.view {
             View::Selected => {
                 if now - self.idle_since >= Duration::from_millis(IDLE_MS) {
-                    self.view = View::Splash;
-                    self.idle_since = now;
-                    self.draw();
+                    self.show_splash();
                 }
             }
             View::Splash => {
@@ -169,11 +167,19 @@ impl Display {
                 }
             }
             View::Received { until, .. } => {
+                // Back to the splash, not the menu: the receiver didn't choose anything.
                 if now >= *until {
-                    self.show_selected(self.selected);
+                    self.show_splash();
                 }
             }
         }
+    }
+
+    /// Show the splash; it switches off after `SPLASH_MS`.
+    fn show_splash(&mut self) {
+        self.view = View::Splash;
+        self.idle_since = Instant::now();
+        self.draw();
     }
 
     fn switch_off(&mut self) {

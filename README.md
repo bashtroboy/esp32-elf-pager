@@ -35,13 +35,14 @@ only about 9 mm across on the 0.96" screen.
 |---|---|---|
 | Message selected | Emoji, name and `n/7` | LEDs pulse *n* times (1 = thumbs up … 7 = QR code) |
 | Message sent | Emoji and `SENT!` for 1.5 s (`FAILED` if no broadcast went out) | One solid flash (none if the send failed) |
-| Message received | Emoji, animated, with the sender's MAC ending, for 5 s, **and** the LED flashes very fast | LEDs flash very fast for 5 s |
-| At startup, and after 10 s with nothing happening | "Elf Pager" splash with the Robotics Centre logo | — |
+| Message received | Emoji, animated, with the sender's MAC ending, for 5 s, then the splash, **and** the LED flashes very fast | LEDs flash very fast for 5 s |
+| At startup, after a received message, and after 10 s with nothing happening | "Elf Pager" splash with the Robotics Centre logo | — |
 | 30 s on the splash | Screen switches off, to save battery | — |
 
 The LEDs flash on every received message, screen or not, to catch the eye.
 
-A received message switches the screen back on and shows itself. A button press wakes
+A received message switches the screen back on and shows itself, then goes back to the
+splash rather than the menu. A button press wakes
 the screen (from off or from the splash) to the selected message, and that press does
 nothing else, so a sleeping board never sends a message you can't see.
 
